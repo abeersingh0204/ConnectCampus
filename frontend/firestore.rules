@@ -1,0 +1,568 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isChitkaraUser() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('^[^@]+@chitkara[.]edu[.]in$');
+    }
+
+    function hasValidStudentProfile(data) {
+      return data.email is string
+        && data.email.lower().matches('^[^@]+@chitkara[.]edu[.]in$')
+        && data.email.lower() == request.auth.token.email.lower()
+        && data.rollNumber is string
+        && data.rollNumber.matches('^[0-9]{10}$')
+        && data.name is string
+        && data.name.size() > 0
+        && (!('photoUrl' in data) || data.photoUrl == null
+          || (data.photoUrl is string && data.photoUrl.size() <= 200000));
+    }
+
+    function isCompleteStudent() {
+      return isChitkaraUser()
+        && exists(/databases/$(database)/documents/profiles/$(request.auth.uid))
+        && hasValidStudentProfile(get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data);
+    }
+
+    function isCampusAdmin() {
+      return isCompleteStudent()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.enabled == true;
+    }
+
+    function roomRegistrationPath(roomId) {
+      return /databases/$(database)/documents/roomRegistrations/$(request.auth.uid + '_' + roomId);
+    }
+
+    function eventRegistrationPath(eventId) {
+      return /databases/$(database)/documents/eventRegistrations/$(request.auth.uid + '_' + eventId);
+    }
+
+    function isRoomParticipant(roomId) {
+      return isCompleteStudent()
+        && exists(/databases/$(database)/documents/rooms/$(roomId))
+        && (get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid
+          || exists(roomRegistrationPath(roomId)));
+    }
+
+    function uniqueBoundedParticipants(data, minSize) {
+      return data.participantUids is list
+        && data.participantUids.size() >= minSize
+        && data.participantUids.size() <= data.capacity
+        && data.participantUids.size() == data.participantUids.toSet().size();
+    }
+
+    function validRoomMembershipUpdate(roomId) {
+      let before = resource.data.participantUids.toSet();
+      let after = request.resource.data.participantUids.toSet();
+      let joined = !(request.auth.uid in before)
+        && request.auth.uid in after
+        && after.size() == before.size() + 1
+        && after.hasAll(before)
+        && existsAfter(roomRegistrationPath(roomId))
+        && getAfter(roomRegistrationPath(roomId)).data.uid == request.auth.uid;
+      let left = request.auth.uid in before
+        && !(request.auth.uid in after)
+        && before.size() == after.size() + 1
+        && before.hasAll(after)
+        && exists(roomRegistrationPath(roomId))
+        && !existsAfter(roomRegistrationPath(roomId));
+      return isCompleteStudent()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantUids', 'joinedCount', 'updatedAt'])
+        && uniqueBoundedParticipants(request.resource.data, 1)
+        && request.resource.data.joinedCount == request.resource.data.participantUids.size()
+        && request.resource.data.joinedCount <= resource.data.capacity
+        && ((joined && resource.data.startsAt > request.time && resource.data.status == 'upcoming') || left);
+    }
+
+    function validEventMembershipUpdate(eventId) {
+      let before = resource.data.participantUids.toSet();
+      let after = request.resource.data.participantUids.toSet();
+      let joined = !(request.auth.uid in before)
+        && request.auth.uid in after
+        && after.size() == before.size() + 1
+        && after.hasAll(before)
+        && existsAfter(eventRegistrationPath(eventId))
+        && getAfter(eventRegistrationPath(eventId)).data.uid == request.auth.uid;
+      let left = request.auth.uid in before
+        && !(request.auth.uid in after)
+        && before.size() == after.size() + 1
+        && before.hasAll(after)
+        && exists(eventRegistrationPath(eventId))
+        && !existsAfter(eventRegistrationPath(eventId));
+      return isCompleteStudent()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantUids', 'attendeeCount', 'updatedAt'])
+        && uniqueBoundedParticipants(request.resource.data, 0)
+        && request.resource.data.attendeeCount == request.resource.data.participantUids.size()
+        && request.resource.data.attendeeCount <= resource.data.capacity
+        && ((joined
+          && resource.data.startsAt > request.time
+          && resource.data.registrationDeadline > request.time
+          && resource.data.status == 'upcoming') || left);
+    }
+
+    match /profiles/{userId} {
+      allow read: if isChitkaraUser() && request.auth.uid == userId;
+      allow create, update: if isChitkaraUser()
+        && request.auth.uid == userId
+        && hasValidStudentProfile(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /rooms/{roomId} {
+      allow read: if isChitkaraUser();
+      allow create: if isCompleteStudent()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.status == 'upcoming'
+        && request.resource.data.startsAt is timestamp
+        && request.resource.data.startsAt > request.time
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= 2
+        && request.resource.data.capacity <= 100
+        && uniqueBoundedParticipants(request.resource.data, 1)
+        && request.resource.data.participantUids == [request.auth.uid]
+        && request.resource.data.joinedCount == 1;
+      allow update: if (isChitkaraUser()
+        && resource.data.hostUid == request.auth.uid
+        && request.resource.data.hostUid == resource.data.hostUid
+        && request.resource.data.participantUids == resource.data.participantUids
+        && request.resource.data.joinedCount == resource.data.joinedCount
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= request.resource.data.joinedCount
+        && request.resource.data.capacity >= 2
+        && request.resource.data.capacity <= 100
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'activity', 'emoji', 'description', 'location', 'time', 'startsAt', 'status', 'capacity', 'updatedAt', 'cancelledAt'
+        ])
+        && (request.resource.data.status == resource.data.status || request.resource.data.status == 'cancelled'))
+        || validRoomMembershipUpdate(roomId);
+      allow delete: if false;
+    }
+
+    match /roomRegistrations/{registrationId} {
+      allow read: if isChitkaraUser()
+        && ((resource == null && registrationId.matches('^' + request.auth.uid + '_.*$'))
+          || (resource != null && (resource.data.uid == request.auth.uid
+            || get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.hostUid == request.auth.uid)));
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.roomId is string
+        && registrationId == request.auth.uid + '_' + request.resource.data.roomId
+        && getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.hostUid != request.auth.uid
+        && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.participantUids
+        && getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.joinedCount <= getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.capacity;
+      allow delete: if isCompleteStudent()
+        && resource.data.uid == request.auth.uid
+        && !(request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.participantUids);
+      allow update: if false;
+    }
+
+    match /roomHostContacts/{roomId} {
+      function isRoomOwner(data) {
+        return isCompleteStudent()
+          && data.roomId == roomId
+          && data.hostUid == request.auth.uid
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+      }
+      allow read: if isChitkaraUser()
+        && (resource == null
+          ? (get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid || exists(roomRegistrationPath(roomId)))
+          : (resource.data.hostUid == request.auth.uid || exists(roomRegistrationPath(roomId))));
+      allow create, update: if isRoomOwner(request.resource.data)
+        && request.resource.data.hostName == get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.name
+        && request.resource.data.hostEmail is string
+        && request.resource.data.hostEmail.lower() == request.auth.token.email.lower()
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.keys().hasOnly(['roomId', 'hostUid', 'hostName', 'hostEmail', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /events/{eventId} {
+      allow read: if isChitkaraUser();
+      allow create: if isCompleteStudent()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.status == 'upcoming'
+        && request.resource.data.startsAt is timestamp
+        && request.resource.data.startsAt > request.time
+        && request.resource.data.registrationDeadline is timestamp
+        && request.resource.data.registrationDeadline <= request.resource.data.startsAt
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= 1
+        && request.resource.data.capacity <= 500
+        && uniqueBoundedParticipants(request.resource.data, 0)
+        && request.resource.data.attendeeCount == 0;
+      allow update: if (isChitkaraUser()
+        && resource.data.hostUid == request.auth.uid
+        && request.resource.data.hostUid == resource.data.hostUid
+        && request.resource.data.participantUids == resource.data.participantUids
+        && request.resource.data.attendeeCount == resource.data.attendeeCount
+        && request.resource.data.capacity == resource.data.capacity
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'club', 'title', 'description', 'dutyLeave', 'date', 'time', 'venue', 'host', 'category', 'emoji', 'tone', 'startsAt', 'registrationDeadline', 'status', 'updatedAt', 'cancelledAt'
+        ])
+        && (request.resource.data.status == resource.data.status || request.resource.data.status == 'cancelled'))
+        || validEventMembershipUpdate(eventId);
+      allow delete: if false;
+    }
+
+    match /eventRegistrations/{registrationId} {
+      allow read: if isChitkaraUser()
+        && ((resource == null && registrationId.matches('^' + request.auth.uid + '_.*$'))
+          || (resource != null && (resource.data.uid == request.auth.uid
+            || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.hostUid == request.auth.uid)));
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.eventId is string
+        && registrationId == request.auth.uid + '_' + request.resource.data.eventId
+        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.hostUid != request.auth.uid
+        && request.auth.uid in getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.participantUids
+        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.attendeeCount <= getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.capacity
+        && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.registrationDeadline > request.time;
+      allow delete: if isCompleteStudent()
+        && resource.data.uid == request.auth.uid
+        && !(request.auth.uid in getAfter(/databases/$(database)/documents/events/$(resource.data.eventId)).data.participantUids);
+      allow update: if false;
+    }
+
+    match /waitlists/{waitlistId} {
+      allow read: if isChitkaraUser()
+        && ((resource == null && waitlistId.matches('^' + request.auth.uid + '_.*$'))
+          || (resource != null && (resource.data.uid == request.auth.uid || resource.data.hostUid == request.auth.uid)));
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.activityType in ['room', 'event']
+        && request.resource.data.activityId is string
+        && waitlistId == request.auth.uid + '_' + request.resource.data.activityType + '_' + request.resource.data.activityId
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.activityName is string
+        && request.resource.data.activityName.size() <= 120
+        && ((request.resource.data.activityType == 'room'
+          && get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.hostUid != request.auth.uid
+          && request.resource.data.hostUid == get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.hostUid
+          && !(request.auth.uid in get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.participantUids)
+          && get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.status == 'upcoming'
+          && get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.startsAt > request.time
+          && get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.joinedCount >= get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.capacity)
+          || (request.resource.data.activityType == 'event'
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.hostUid != request.auth.uid
+          && request.resource.data.hostUid == get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.hostUid
+          && !(request.auth.uid in get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.participantUids)
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.status == 'upcoming'
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.startsAt > request.time
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.registrationDeadline > request.time
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.attendeeCount >= get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.capacity));
+      allow update: if false;
+      allow delete: if isChitkaraUser() && resource.data.uid == request.auth.uid;
+    }
+
+    match /reminders/{reminderId} {
+      allow read, delete: if isChitkaraUser() && resource.data.uid == request.auth.uid;
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.activityType in ['room', 'event']
+        && request.resource.data.activityId is string
+        && reminderId == request.auth.uid + '_' + request.resource.data.activityType + '_' + request.resource.data.activityId
+        && request.resource.data.status == 'scheduled'
+        && request.resource.data.activityName is string
+        && request.resource.data.startsAt is timestamp
+        && request.resource.data.remindAt is timestamp
+        && request.resource.data.remindAt < request.resource.data.startsAt
+        && ((request.resource.data.activityType == 'room'
+          && exists(/databases/$(database)/documents/roomRegistrations/$(request.auth.uid + '_' + request.resource.data.activityId)))
+          || (request.resource.data.activityType == 'event'
+          && exists(/databases/$(database)/documents/eventRegistrations/$(request.auth.uid + '_' + request.resource.data.activityId))));
+      allow update: if isChitkaraUser()
+        && resource.data.uid == request.auth.uid
+        && resource.data.status == 'scheduled'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'deliveredAt'])
+        && request.resource.data.status == 'delivered';
+    }
+
+    match /reports/{reportId} {
+      allow create: if isCompleteStudent()
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.activityType in ['room', 'event']
+        && request.resource.data.activityId is string
+        && request.resource.data.targetUid is string
+        && request.resource.data.targetUid != request.auth.uid
+        && request.resource.data.reason in ['Inappropriate content', 'Spam', 'Unsafe activity', 'Harassment', 'Other']
+        && request.resource.data.status == 'open'
+        && request.resource.data.keys().hasOnly(['reporterUid', 'activityType', 'activityId', 'targetUid', 'reason', 'details', 'status', 'createdAt'])
+        && (!('details' in request.resource.data) || (request.resource.data.details is string && request.resource.data.details.size() <= 500))
+        && ((request.resource.data.activityType == 'room'
+          && exists(/databases/$(database)/documents/rooms/$(request.resource.data.activityId))
+          && get(/databases/$(database)/documents/rooms/$(request.resource.data.activityId)).data.hostUid == request.resource.data.targetUid)
+          || (request.resource.data.activityType == 'event'
+          && exists(/databases/$(database)/documents/events/$(request.resource.data.activityId))
+          && get(/databases/$(database)/documents/events/$(request.resource.data.activityId)).data.hostUid == request.resource.data.targetUid));
+      allow read: if isCampusAdmin();
+      allow update: if isCampusAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminNote', 'reviewedBy', 'updatedAt'])
+        && request.resource.data.status in ['open', 'in_review', 'resolved']
+        && request.resource.data.adminNote is string
+        && request.resource.data.adminNote.size() <= 1000
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.updatedAt is timestamp;
+      allow delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow read: if isChitkaraUser() && request.auth.uid == adminUid;
+      allow write: if false;
+    }
+
+    match /roomRatings/{ratingId} {
+      function eligibleRoomRating(data) {
+        return isCompleteStudent()
+          && data.uid == request.auth.uid
+          && data.roomId is string
+          && ratingId == request.auth.uid + '_' + data.roomId
+          && data.status in ['rated', 'skipped']
+          && data.aggregated == (data.status == 'rated')
+          && data.stars is int
+          && ((data.status == 'rated' && data.stars >= 1 && data.stars <= 5)
+            || (data.status == 'skipped' && data.stars == 0))
+          && data.feedback is string && data.feedback.size() <= 500
+          && data.updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(data.roomId))
+          && data.hostUid == get(/databases/$(database)/documents/rooms/$(data.roomId)).data.hostUid
+          && data.hostUid != request.auth.uid
+          && get(/databases/$(database)/documents/rooms/$(data.roomId)).data.status != 'cancelled'
+          && get(/databases/$(database)/documents/rooms/$(data.roomId)).data.startsAt <= request.time
+          && exists(roomRegistrationPath(data.roomId));
+      }
+      allow read: if isChitkaraUser()
+        && (resource == null
+          ? ratingId.matches('^' + request.auth.uid + '_.*$')
+          : resource.data.uid == request.auth.uid);
+      allow create: if eligibleRoomRating(request.resource.data)
+        && request.resource.data.keys().hasOnly(['uid', 'roomId', 'hostUid', 'status', 'stars', 'feedback', 'aggregated', 'updatedAt']);
+      allow update: if resource.data.uid == request.auth.uid
+        && eligibleRoomRating(request.resource.data)
+        && !(resource.data.status == 'rated' && request.resource.data.status == 'skipped')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'stars', 'feedback', 'aggregated', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /hostRatingSummaries/{hostUid} {
+      function hasMatchingRating(data) {
+        let ratingPath = /databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + data.sourceRoomId);
+        return isCompleteStudent()
+          && data.hostUid == hostUid
+          && data.ratingCount is int && data.ratingCount > 0
+          && data.totalStars is int && data.totalStars >= data.ratingCount && data.totalStars <= data.ratingCount * 5
+          && existsAfter(ratingPath)
+          && getAfter(ratingPath).data.uid == request.auth.uid
+          && getAfter(ratingPath).data.roomId == data.sourceRoomId
+          && getAfter(ratingPath).data.hostUid == hostUid
+          && getAfter(ratingPath).data.status == 'rated'
+          && getAfter(ratingPath).data.aggregated == true;
+      }
+      allow read: if isChitkaraUser();
+      allow create: if hasMatchingRating(request.resource.data)
+        && request.resource.data.keys().hasOnly(['hostUid', 'ratingCount', 'totalStars', 'sourceRoomId', 'updatedAt'])
+        && request.resource.data.ratingCount == 1
+        && request.resource.data.totalStars == getAfter(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId)).data.stars
+        && request.resource.data.updatedAt == request.time;
+      allow update: if hasMatchingRating(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ratingCount', 'totalStars', 'sourceRoomId', 'updatedAt'])
+        && request.resource.data.ratingCount == resource.data.ratingCount + ((exists(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId))
+          && get(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId)).data.aggregated == true) ? 0 : 1)
+        && request.resource.data.totalStars == resource.data.totalStars
+          + getAfter(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId)).data.stars
+          - ((exists(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId))
+            && get(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId)).data.aggregated == true)
+            ? get(/databases/$(database)/documents/roomRatings/$(request.auth.uid + '_' + request.resource.data.sourceRoomId)).data.stars : 0)
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /roomMessages/{messageId} {
+      allow read: if isRoomParticipant(resource.data.roomId);
+      allow create: if isRoomParticipant(request.resource.data.roomId)
+        && request.resource.data.senderUid == request.auth.uid
+        && request.resource.data.senderName is string
+        && request.resource.data.senderName.size() <= 80
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 1000
+        && request.resource.data.createdAt == request.time
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.status != 'cancelled'
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.startsAt > request.time - duration.value(2, 'h')
+        && request.resource.data.keys().hasOnly(['roomId', 'senderUid', 'senderName', 'text', 'createdAt']);
+      allow update, delete: if false;
+    }
+
+    match /roomChatReads/{readId} {
+      allow read: if isChitkaraUser() && resource.data.uid == request.auth.uid;
+      allow create: if isRoomParticipant(request.resource.data.roomId)
+        && request.resource.data.uid == request.auth.uid
+        && readId == request.auth.uid + '_' + request.resource.data.roomId
+        && request.resource.data.lastReadAt == request.time
+        && request.resource.data.keys().hasOnly(['uid', 'roomId', 'lastReadAt']);
+      allow update: if isRoomParticipant(request.resource.data.roomId)
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.roomId == resource.data.roomId
+        && request.resource.data.lastReadAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastReadAt']);
+      allow delete: if false;
+    }
+
+    match /roomCheckIns/{roomId} {
+      function isRoomHost(data) {
+        return isCompleteStudent()
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid
+          && data.hostUid == request.auth.uid
+          && data.roomId == roomId;
+      }
+      allow read: if isChitkaraUser() && (resource == null || resource.data.hostUid == request.auth.uid);
+      allow create: if isRoomHost(request.resource.data)
+        && request.resource.data.code is string
+        && request.resource.data.code.matches('^[0-9]{6}$')
+        && request.resource.data.open == true
+        && request.resource.data.updatedAt == request.time
+        && get(/databases/$(database)/documents/rooms/$(roomId)).data.status != 'cancelled'
+        && get(/databases/$(database)/documents/rooms/$(roomId)).data.startsAt <= request.time + duration.value(30, 'm')
+        && get(/databases/$(database)/documents/rooms/$(roomId)).data.startsAt > request.time
+        && request.resource.data.keys().hasOnly(['roomId', 'hostUid', 'code', 'open', 'updatedAt']);
+      allow update: if isRoomHost(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['code', 'open', 'updatedAt'])
+        && request.resource.data.code is string
+        && request.resource.data.code.matches('^[0-9]{6}$')
+        && request.resource.data.open is bool
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /roomAttendance/{attendanceId} {
+      allow read: if isChitkaraUser()
+        && (resource == null || resource.data.uid == request.auth.uid
+          || get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.hostUid == request.auth.uid);
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.roomId is string
+        && attendanceId == request.auth.uid + '_' + request.resource.data.roomId
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.displayName == get(/databases/$(database)/documents/roomRegistrations/$(request.auth.uid + '_' + request.resource.data.roomId)).data.displayName
+        && request.resource.data.checkInCode is string
+        && request.resource.data.checkedInAt == request.time
+        && request.resource.data.keys().hasOnly(['uid', 'roomId', 'displayName', 'checkInCode', 'checkedInAt'])
+        && exists(roomRegistrationPath(request.resource.data.roomId))
+        && exists(/databases/$(database)/documents/roomCheckIns/$(request.resource.data.roomId))
+        && get(/databases/$(database)/documents/roomCheckIns/$(request.resource.data.roomId)).data.open == true
+        && get(/databases/$(database)/documents/roomCheckIns/$(request.resource.data.roomId)).data.code == request.resource.data.checkInCode
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.status != 'cancelled'
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.startsAt <= request.time + duration.value(30, 'm')
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.startsAt > request.time;
+      allow update, delete: if false;
+    }
+
+    match /eventCheckIns/{eventId} {
+      function isEventHost(data) {
+        return isCompleteStudent()
+          && exists(/databases/$(database)/documents/events/$(eventId))
+          && get(/databases/$(database)/documents/events/$(eventId)).data.hostUid == request.auth.uid
+          && data.hostUid == request.auth.uid && data.eventId == eventId;
+      }
+      allow read: if isChitkaraUser() && (resource == null || resource.data.hostUid == request.auth.uid);
+      allow create: if isEventHost(request.resource.data)
+        && request.resource.data.code is string && request.resource.data.code.matches('^[0-9]{6}$')
+        && request.resource.data.open == true && request.resource.data.updatedAt == request.time
+        && get(/databases/$(database)/documents/events/$(eventId)).data.status != 'cancelled'
+        && get(/databases/$(database)/documents/events/$(eventId)).data.startsAt <= request.time + duration.value(30, 'm')
+        && get(/databases/$(database)/documents/events/$(eventId)).data.startsAt > request.time
+        && request.resource.data.keys().hasOnly(['eventId', 'hostUid', 'code', 'open', 'updatedAt']);
+      allow update: if isEventHost(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['code', 'open', 'updatedAt'])
+        && request.resource.data.code is string && request.resource.data.code.matches('^[0-9]{6}$')
+        && request.resource.data.open is bool && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /eventAttendance/{attendanceId} {
+      allow read: if isChitkaraUser() && (resource == null || resource.data.uid == request.auth.uid || resource.data.hostUid == request.auth.uid);
+      allow create: if isCompleteStudent()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.eventId is string
+        && attendanceId == request.auth.uid + '_' + request.resource.data.eventId
+        && request.resource.data.hostUid == get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.hostUid
+        && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 80
+        && request.resource.data.displayName == get(/databases/$(database)/documents/eventRegistrations/$(request.auth.uid + '_' + request.resource.data.eventId)).data.displayName
+        && request.resource.data.checkInCode is string && request.resource.data.checkedInAt == request.time
+        && request.resource.data.keys().hasOnly(['uid', 'eventId', 'hostUid', 'displayName', 'checkInCode', 'checkedInAt'])
+        && exists(/databases/$(database)/documents/eventRegistrations/$(request.auth.uid + '_' + request.resource.data.eventId))
+        && exists(/databases/$(database)/documents/eventCheckIns/$(request.resource.data.eventId))
+        && get(/databases/$(database)/documents/eventCheckIns/$(request.resource.data.eventId)).data.open == true
+        && get(/databases/$(database)/documents/eventCheckIns/$(request.resource.data.eventId)).data.code == request.resource.data.checkInCode
+        && get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.status != 'cancelled'
+        && get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.startsAt <= request.time + duration.value(30, 'm')
+        && get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.startsAt > request.time;
+      allow update, delete: if false;
+    }
+
+    match /blocks/{blockId} {
+      allow read, delete: if isChitkaraUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isCompleteStudent()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.blockedUid is string
+        && request.resource.data.blockedUid != request.auth.uid
+        && blockId == request.auth.uid + '_' + request.resource.data.blockedUid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 100;
+      allow update: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow read, delete: if isChitkaraUser() && resource.data.recipientUid == request.auth.uid;
+      allow create: if isCompleteStudent()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.recipientUid is string
+        && request.resource.data.recipientUid != request.auth.uid
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 240
+        && request.resource.data.read == false
+        && ((request.resource.data.type == 'room_joined'
+            && request.resource.data.sourceId == request.auth.uid + '_' + request.resource.data.roomId
+            && getAfter(/databases/$(database)/documents/roomRegistrations/$(request.resource.data.sourceId)).data.uid == request.auth.uid
+            && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.hostUid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'room_left'
+            && request.resource.data.sourceId == request.auth.uid + '_' + request.resource.data.roomId
+            && get(/databases/$(database)/documents/roomRegistrations/$(request.resource.data.sourceId)).data.uid == request.auth.uid
+            && !(request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.participantUids)
+            && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.hostUid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'room_cancelled'
+            && request.resource.data.actorUid == get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.hostUid
+            && getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.status == 'cancelled'
+            && get(/databases/$(database)/documents/roomRegistrations/$(request.resource.data.sourceId)).data.uid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'event_registered'
+            && request.resource.data.sourceId == request.auth.uid + '_' + request.resource.data.eventId
+            && getAfter(/databases/$(database)/documents/eventRegistrations/$(request.resource.data.sourceId)).data.uid == request.auth.uid
+            && get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.hostUid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'event_registration_cancelled'
+            && request.resource.data.sourceId == request.auth.uid + '_' + request.resource.data.eventId
+            && get(/databases/$(database)/documents/eventRegistrations/$(request.resource.data.sourceId)).data.uid == request.auth.uid
+            && !(request.auth.uid in getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.participantUids)
+            && get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.hostUid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'event_cancelled'
+            && request.resource.data.actorUid == get(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.hostUid
+            && getAfter(/databases/$(database)/documents/events/$(request.resource.data.eventId)).data.status == 'cancelled'
+            && get(/databases/$(database)/documents/eventRegistrations/$(request.resource.data.sourceId)).data.uid == request.resource.data.recipientUid)
+          || (request.resource.data.type == 'room_message'
+            && request.resource.data.roomId is string
+            && request.resource.data.sourceId is string
+            && getAfter(/databases/$(database)/documents/roomMessages/$(request.resource.data.sourceId)).data.senderUid == request.auth.uid
+            && getAfter(/databases/$(database)/documents/roomMessages/$(request.resource.data.sourceId)).data.roomId == request.resource.data.roomId
+            && request.resource.data.recipientUid in get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.participantUids));
+      allow update: if isChitkaraUser()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+        && request.resource.data.read is bool;
+    }
+  }
+}

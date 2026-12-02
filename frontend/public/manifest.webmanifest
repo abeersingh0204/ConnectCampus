@@ -1,0 +1,14 @@
+{
+  "name": "CampusConnect",
+  "short_name": "CampusConnect",
+  "description": "Find campus rooms, events, and people to join.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f6f5fb",
+  "theme_color": "#6c4cff",
+  "icons": [
+    { "src": "/campusconnect.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
