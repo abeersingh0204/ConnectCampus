@@ -45,6 +45,8 @@ Firebase is installed and the app includes email/password sign-up, email verific
 
 Profile pictures are resized to a small WebP image and stored in the student's private Firestore profile, so they sync across devices without enabling Cloud Storage. [Firebase's current Storage policy requires the Blaze plan](https://firebase.google.com/docs/storage/faqs-storage-changes-announced-sept-2024), so this project avoids that service. Reminders are shown in CampusConnect while it is open or the next time a student opens it; they do not use background push notifications. A waitlisted student sees an in-app message when a spot opens and can claim it; spots are not reserved in the background. Reports are stored privately in Firestore; review them from the Firebase Console.
 
+If Firebase is not configured in a production build, CampusConnect shows a configuration error instead of silently displaying sample rooms and events. Sample data is available only in development when Firebase is not configured.
+
 ## Package install
 
 Firebase is already installed and recorded in `package.json` and `package-lock.json`. If you need to reinstall dependencies, run:

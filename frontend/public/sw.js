@@ -1,4 +1,4 @@
-const CACHE_NAME = 'campusconnect-shell-v1'
+const CACHE_NAME = 'campusconnect-shell-v2'
 const SHELL_FILES = ['/', '/manifest.webmanifest', '/favicon.svg', '/campusconnect.svg']
 
 self.addEventListener('install', (event) => {

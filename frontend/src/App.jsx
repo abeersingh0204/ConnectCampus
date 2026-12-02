@@ -19,13 +19,14 @@ const emptyProfile = (user = {}) => ({ name: user.displayName || '', phone: '', 
 const initialNotificationPermission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
 
 function App() {
+  const demoMode = import.meta.env.DEV && !firebaseReady
   const [authUser, setAuthUser] = useState(null)
   const [authLoading, setAuthLoading] = useState(firebaseReady)
   const currentUserId = authUser?.uid || 'campusconnect-local-user'
   const [activePage, setActivePage] = useState('rooms')
-  const [rooms, setRooms] = useState(() => firebaseReady ? [] : roomsData)
+  const [rooms, setRooms] = useState(() => demoMode ? roomsData : [])
   const [joinedRooms, setJoinedRooms] = useState([])
-  const [events, setEvents] = useState(() => firebaseReady ? [] : eventsData)
+  const [events, setEvents] = useState(() => demoMode ? eventsData : [])
   const [registeredEvents, setRegisteredEvents] = useState([])
   const [profile, setProfile] = useState(() => emptyProfile())
   const [appError, setAppError] = useState('')
@@ -368,6 +369,7 @@ function App() {
     setInstallPrompt(null)
   }
 
+  if (!firebaseReady && import.meta.env.PROD) return <main className="auth-loading" role="alert">CampusConnect is unavailable because Firebase configuration is missing. Configure the required VITE_FIREBASE_* variables and redeploy.</main>
   if (firebaseReady && authLoading) return <main className="auth-loading">Connecting to CampusConnect…</main>
   if (firebaseReady && !authUser) return <AuthPage />
   return <>
